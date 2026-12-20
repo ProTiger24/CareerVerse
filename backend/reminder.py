@@ -1,7 +1,5 @@
 import os
-import smtplib
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
+import requests
 import firebase_admin
 from firebase_admin import credentials, db, auth
 from datetime import datetime
@@ -9,42 +7,69 @@ import schedule
 import time
 from dotenv import load_dotenv
 
-# .env ফাইল থেকে ইমেইল এবং পাসওয়ার্ড লোড করা
+# .env ফাইল থেকে এনভায়রনমেন্ট ভ্যারিয়েবল লোড করা (লোকাল ডেভেলপমেন্টের জন্য)
 load_dotenv()
 
-# === Render এবং লোকাল—দুই জায়গায় কাজ করার জন্য স্মার্ট পাথ ডিটেকশন ===
+# === Render এবং লোকাল—দুই জায়গায় কাজ করার জন্য স্মার্ট পাথ ডিটেকশন ===
 key_path = "serviceAccountKey.json"
 if os.path.exists("/etc/secrets/serviceAccountKey.json"):
     key_path = "/etc/secrets/serviceAccountKey.json"
 
-# ফায়ারবেস অ্যাডমিন সেটআপ
+# ফায়ারবেস অ্যাডমিন সেটআপ
 cred = credentials.Certificate(key_path)
 firebase_admin.initialize_app(cred, {
-    'databaseURL': 'https://careerverse-f0a15-default-rtdb.firebaseio.com/' 
+    'databaseURL': 'https://careerverse-f0a15-default-rtdb.firebaseio.com/'
 })
 
-EMAIL_USER = os.getenv("EMAIL_USER")
-EMAIL_PASS = os.getenv("EMAIL_PASS")
+# === Brevo HTTP API কনফিগারেশন ===
+# Render Environment Variables থেকে লোড হবে
+BREVO_API_KEY = os.getenv("BREVO_API_KEY")
+BREVO_SENDER_EMAIL = os.getenv("BREVO_SENDER_EMAIL") or os.getenv("EMAIL_USER", "")
+BREVO_SENDER_NAME = os.getenv("BREVO_SENDER_NAME", "CareerVerse")
+
 
 def send_email(to_email, subject, html_content):
-    msg = MIMEMultipart()
-    msg['From'] = f"CareerVerse <{EMAIL_USER}>"
-    msg['To'] = to_email
-    msg['Subject'] = subject
-    msg.attach(MIMEText(html_content, 'html'))
+    """Brevo Transactional Email HTTP API দিয়ে ইমেইল পাঠায় (Render-এ SMTP ব্লক এড়াতে)"""
+    if not BREVO_API_KEY:
+        print("❌ BREVO_API_KEY সেট করা নেই। Render Environment-এ যোগ করুন।")
+        return
+    if not BREVO_SENDER_EMAIL:
+        print("❌ BREVO_SENDER_EMAIL সেট করা নেই অথবা ভেরিফাই করা হয়নি।")
+        return
+
+    url = "https://api.brevo.com/v3/smtp/email"
+    payload = {
+        "sender": {
+            "name": BREVO_SENDER_NAME,
+            "email": BREVO_SENDER_EMAIL
+        },
+        "to": [
+            {"email": to_email}
+        ],
+        "subject": subject,
+        "htmlContent": html_content
+    }
+    headers = {
+        "api-key": BREVO_API_KEY,
+        "Content-Type": "application/json",
+        "Accept": "application/json"
+    }
 
     try:
-        with smtplib.SMTP_SSL('smtp.gmail.com', 465, timeout=20) as server:
-            server.login(EMAIL_USER, EMAIL_PASS)
-            server.send_message(msg)
-        print(f"✅ Reminder email sent to {to_email}")
+        response = requests.post(url, json=payload, headers=headers, timeout=20)
+        if response.status_code in (200, 201):
+            msg_id = response.json().get("messageId", "N/A")
+            print(f"✅ Reminder email sent to {to_email} | Message ID: {msg_id}")
+        else:
+            print(f"❌ Failed to send to {to_email} | Status: {response.status_code} | Response: {response.text}")
     except Exception as e:
         print(f"❌ Failed to send to {to_email}: {e}")
+
 
 def check_and_send_reminders():
     print(f"\n⏰ Checking tasks at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     today_str = datetime.now().strftime('%Y-%m-%d')
-    
+
     users_ref = db.reference('users')
     users = users_ref.get()
 
@@ -55,21 +80,21 @@ def check_and_send_reminders():
     for user_id, user_data in users.items():
         email = None
         user_name = "Student"
-        
+
         profile_data = user_data.get('profile', {})
         if profile_data:
             user_name = profile_data.get('displayName', user_name)
             email = profile_data.get('email')
-            
+
         email = email or user_data.get('email')
-        
+
         if not email:
             try:
                 user_record = auth.get_user(user_id)
                 email = user_record.email
                 if user_record.display_name:
                     user_name = user_record.display_name
-            except Exception as e:
+            except Exception:
                 pass
 
         if not email:
@@ -83,15 +108,19 @@ def check_and_send_reminders():
         for task_id, task in tasks.items():
             task_date = task.get('taskDate', '')
             is_completed = task.get('completed', False)
-            
+
             if task_date == today_str and not is_completed:
                 incomplete_tasks.append(task.get('title', 'Unnamed Task'))
 
         if incomplete_tasks:
             print(f"🔍 User {email} has {len(incomplete_tasks)} incomplete tasks today.")
-            
-            task_list_html = "".join([f"<div style='padding: 10px; border-bottom: 1px solid #e5e7eb; color: #1f2937; font-weight: 500;'><span style='color: #6366F1; margin-right: 8px;'>▹</span> {t}</div>" for t in incomplete_tasks])
-            
+
+            task_list_html = "".join([
+                f"<div style='padding: 10px; border-bottom: 1px solid #e5e7eb; color: #1f2937; font-weight: 500;'>"
+                f"<span style='color: #6366F1; margin-right: 8px;'>▹</span> {t}</div>"
+                for t in incomplete_tasks
+            ])
+
             html_body = f"""
             <!DOCTYPE html>
             <html>
@@ -116,7 +145,7 @@ def check_and_send_reminders():
                 <div class="content">
                   <h2 style="margin-top: 0; color: #111827;">Hello {user_name}! 👋</h2>
                   <p>Hope you're having a great day. This is a gentle reminder that you still have <strong>{len(incomplete_tasks)}</strong> incomplete task(s) scheduled for today:</p>
-                  
+
                   <div class="task-box">
                     {task_list_html}
                   </div>
@@ -137,8 +166,9 @@ def check_and_send_reminders():
             </body>
             </html>
             """
-            
+
             send_email(email, "Action Required: Incomplete Tasks for Today ⚠️", html_body)
+
 
 # === এখানে আর কোনো while True লুপ নেই ===
 # কারণ main.py থেকে থ্রেড হিসেবে এটি চলবে।

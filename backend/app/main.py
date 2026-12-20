@@ -1,14 +1,24 @@
-from fastapi import FastAPI
-import threading
+import os
 import time
+
+# === Dhaka Timezone Fix (সবার আগে সেট করতে হবে) ===
+# Render সার্ভার UTC-তে চলে, তাই প্রসেসের টাইমজোন Asia/Dhaka সেট করা হচ্ছে
+os.environ["TZ"] = "Asia/Dhaka"
+try:
+    time.tzset()
+except AttributeError:
+    # Windows-এ tzset() থাকে না, লোকাল টেস্টের জন্য безопасно
+    pass
+
+import threading
 import schedule
 import sys
-import os
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
-# reminder.py ফাইলটি app ফোল্ডারের বাইরে (backend ফোল্ডারে) আছে, তাই পাথ সেট করা হচ্ছে
+# reminder.py ফাইলটি app ফোল্ডারের বাইরে (backend ফোল্ডারে) আছে
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from reminder import check_and_send_reminders
-from fastapi.middleware.cors import CORSMiddleware
 from app.routers import ai, reports
 
 app = FastAPI(title="CareerVerse AI Backend")
@@ -25,18 +35,35 @@ app.add_middleware(
 app.include_router(ai.router, prefix="/api/ai", tags=["AI"])
 app.include_router(reports.router, prefix="/api/reports", tags=["Reports"])
 
+
 @app.get("/")
 def root():
     return {"message": "CareerVerse AI Backend is running 🚀"}
+
+
 # === Background Scheduler Setup ===
+scheduler_started = False
+
+
 def run_scheduler():
+    # এখন প্রসেস টাইমজোন Asia/Dhaka, তাই 20:00 মানে বাংলাদেশ সময় রাত ৮টা
     schedule.every().day.at("20:00").do(check_and_send_reminders)
-    print("🚀 Background Reminder Scheduler Started! It will run daily at 20:00.")
+
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S %Z")
+    print(f"🚀 Background Reminder Scheduler Started! Current time: {now_str}")
+    print("⏰ It will run daily at 20:00 (Asia/Dhaka).")
+
     while True:
         schedule.run_pending()
         time.sleep(60)
 
+
 @app.on_event("startup")
 def start_scheduler():
+    global scheduler_started
+    if scheduler_started:
+        return
+    scheduler_started = True
+
     thread = threading.Thread(target=run_scheduler, daemon=True)
     thread.start()
