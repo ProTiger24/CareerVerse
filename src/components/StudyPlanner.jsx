@@ -3,8 +3,8 @@ import { useAuth } from '../context/AuthContext';
 import { ref, onValue, push, set, update, remove } from 'firebase/database';
 import { realtimeDb } from '../firebase/config';
 import { motion, AnimatePresence } from 'framer-motion';
-import { 
-  BookOpen, Plus, X, Trash2, Edit3, Save, Play, StopCircle, Clock, 
+import {
+  BookOpen, Plus, X, Trash2, Edit3, Save, Play, StopCircle, Clock,
   CheckCircle2, Circle, Target, ChevronRight, Calendar, AlertCircle,
   TrendingUp, Trophy, Sparkles, Send, RefreshCw, Flame, ListChecks,
   ChevronLeft, Layers, GraduationCap, Timer, Award
@@ -17,6 +17,8 @@ const COLOR_OPTIONS = [
 ];
 
 const ICON_OPTIONS = ['📘', '📗', '📙', '📕', '💻', '🧮', '📐', '🔬', '🎨', '🌐', '⚗️', '🩺', '💼', '✍️', '🎯', '🏛️'];
+
+const API_BASE = import.meta.env.VITE_API_URL || 'https://careerverse2.onrender.com';
 
 const StudyPlanner = () => {
   const { user } = useAuth();
@@ -69,7 +71,13 @@ const StudyPlanner = () => {
     const unsub = onValue(subRef, (snap) => {
       const data = snap.val();
       if (data) {
-        const list = Object.keys(data).map(k => ({ id: k, ...data[k], chapters: data[k].chapters ? Object.keys(data[k].chapters).map(ck => ({ id: ck, ...data[k].chapters[ck] })) : [] }));
+        const list = Object.keys(data).map(k => ({
+          id: k,
+          ...data[k],
+          chapters: data[k].chapters
+            ? Object.keys(data[k].chapters).map(ck => ({ id: ck, ...data[k].chapters[ck] }))
+            : []
+        }));
         list.sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
         setSubjects(list);
       } else setSubjects([]);
@@ -110,7 +118,6 @@ const StudyPlanner = () => {
     if (!subjectForm.name.trim()) { setError('Enter subject name'); return; }
     try {
       if (editingSubjectId) {
-        // Update
         await update(ref(realtimeDb, `users/${userId}/studySubjects/${editingSubjectId}`), {
           name: subjectForm.name.trim(),
           icon: subjectForm.icon,
@@ -121,7 +128,6 @@ const StudyPlanner = () => {
           updatedAt: new Date().toISOString()
         });
       } else {
-        // Create new
         const subRef = ref(realtimeDb, `users/${userId}/studySubjects`);
         const newRef = push(subRef);
         await set(newRef, { ...subjectForm, name: subjectForm.name.trim() });
@@ -160,14 +166,10 @@ const StudyPlanner = () => {
         title: chapterForm.title.trim(),
         estMinutes: Number(chapterForm.estMinutes) || 60,
         notes: chapterForm.notes || '',
-        status: 'not-started', // not-started | in-progress | completed
+        status: 'not-started',
         totalTime: 0,
         completedAt: null,
-        revisions: {
-          r1: null, // tomorrow
-          r2: null, // 3 days
-          r3: null  // 7 days
-        },
+        revisions: { r1: null, r2: null, r3: null },
         createdAt: new Date().toISOString()
       });
       setChapterForm(emptyChapter);
@@ -190,7 +192,6 @@ const StudyPlanner = () => {
     const data = { status: next };
     if (next === 'completed') {
       data.completedAt = new Date().toISOString();
-      // Schedule revisions
       const today = new Date();
       const tomorrow = new Date(today); tomorrow.setDate(today.getDate() + 1);
       const in3days = new Date(today); in3days.setDate(today.getDate() + 3);
@@ -220,7 +221,6 @@ const StudyPlanner = () => {
     const duration = Math.floor((Date.now() - activeTimer.startTime) / 1000);
     const { subjectId, chapterId, chapter } = activeTimer;
     try {
-      // Update chapter
       const chRef = ref(realtimeDb, `users/${userId}/studySubjects/${subjectId}/chapters/${chapterId}`);
       await update(chRef, {
         totalTime: (chapter.totalTime || 0) + duration,
@@ -228,7 +228,6 @@ const StudyPlanner = () => {
         lastStudied: new Date().toISOString()
       });
 
-      // Save session
       const sRef = ref(realtimeDb, `users/${userId}/studySessions`);
       const newRef = push(sRef);
       await set(newRef, {
@@ -241,7 +240,6 @@ const StudyPlanner = () => {
         endTime: new Date().toISOString()
       });
 
-      // Also push to taskHistory for unified report
       const hRef = ref(realtimeDb, `users/${userId}/taskHistory`);
       const hNew = push(hRef);
       await set(hNew, {
@@ -262,23 +260,44 @@ const StudyPlanner = () => {
   /* ============= AI PLAN ============= */
   const generateAIPlan = async () => {
     if (!aiInput.trim() || !userId) return;
+
     setAiLoading(true);
+    setError('');
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 60000); // Render cold start + AI response
+
     try {
-      // TODO: call Python backend /api/ai/plan endpoint
-      // Placeholder — parse simple user input
-      const resp = await fetch('http://localhost:8000/api/ai/ask', {
+      const resp = await fetch(`${API_BASE}/api/ai/ask`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           query: `Create a study plan: ${aiInput}. Return a JSON list of subjects with chapter names and suggested minutes per chapter.`,
           context: 'study planning'
-        })
+        }),
+        signal: controller.signal
       });
+
+      clearTimeout(timeoutId);
+
+      if (!resp.ok) {
+        const errText = await resp.text();
+        throw new Error(`HTTP ${resp.status}: ${errText}`);
+      }
+
       const data = await resp.json();
-      // Just show response (full auto-parse could be added later)
-      alert('AI Response:\n\n' + (data.response || 'No response'));
-    } catch (err) { setError('AI unavailable'); }
-    setAiLoading(false);
+      alert('AI Response:\n\n' + (data.response || JSON.stringify(data)));
+    } catch (err) {
+      console.error('AI Plan Error:', err);
+      if (err.name === 'AbortError') {
+        setError('AI server response timeout. Please try again.');
+      } else {
+        setError('AI unavailable: ' + (err.message || 'Please try again'));
+      }
+    } finally {
+      clearTimeout(timeoutId);
+      setAiLoading(false);
+    }
   };
 
   /* ============= HELPERS ============= */
@@ -370,9 +389,8 @@ const StudyPlanner = () => {
           <button
             key={t.id}
             onClick={() => { setView(t.id); setActiveSubjectId(null); }}
-            className={`px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 transition-all ${
-              view === t.id ? 'bg-[#6366F1] text-white' : 'text-[#9CA3AF] hover:text-white'
-            }`}
+            className={`px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 transition-all ${view === t.id ? 'bg-[#6366F1] text-white' : 'text-[#9CA3AF] hover:text-white'
+              }`}
           >
             <t.icon className="w-3.5 h-3.5" /> {t.label}
           </button>
@@ -462,9 +480,8 @@ const StudyPlanner = () => {
                     <button
                       key={ic} type="button"
                       onClick={() => setSubjectForm({ ...subjectForm, icon: ic })}
-                      className={`w-9 h-9 rounded-lg flex items-center justify-center text-lg transition-all ${
-                        subjectForm.icon === ic ? 'bg-[#6366F1]/30 border-2 border-[#6366F1]' : 'bg-[#0F1420] border border-[#1F2937] hover:bg-[#1F2937]'
-                      }`}
+                      className={`w-9 h-9 rounded-lg flex items-center justify-center text-lg transition-all ${subjectForm.icon === ic ? 'bg-[#6366F1]/30 border-2 border-[#6366F1]' : 'bg-[#0F1420] border border-[#1F2937] hover:bg-[#1F2937]'
+                        }`}
                     >
                       {ic}
                     </button>
@@ -587,9 +604,8 @@ const StudyPlanner = () => {
                     <div className="flex items-center justify-between text-[11px] pt-3 border-t border-[#1F2937]">
                       <div className="flex items-center gap-3">
                         {st.examDaysLeft !== null && (
-                          <span className={`flex items-center gap-1 font-semibold ${
-                            st.examDaysLeft <= 7 ? 'text-red-400' : st.examDaysLeft <= 21 ? 'text-amber-400' : 'text-[#9CA3AF]'
-                          }`}>
+                          <span className={`flex items-center gap-1 font-semibold ${st.examDaysLeft <= 7 ? 'text-red-400' : st.examDaysLeft <= 21 ? 'text-amber-400' : 'text-[#9CA3AF]'
+                            }`}>
                             <Calendar className="w-3 h-3" />
                             {st.examDaysLeft > 0 ? `${st.examDaysLeft}d left` : 'Exam passed'}
                           </span>
@@ -739,11 +755,10 @@ const StudyPlanner = () => {
                     <motion.div
                       key={ch.id}
                       initial={{ opacity: 0 }} animate={{ opacity: 1 }}
-                      className={`p-3.5 rounded-xl border transition-all ${
-                        ch.status === 'completed' ? 'bg-emerald-500/5 border-emerald-500/20'
+                      className={`p-3.5 rounded-xl border transition-all ${ch.status === 'completed' ? 'bg-emerald-500/5 border-emerald-500/20'
                         : ch.status === 'in-progress' ? 'bg-[#6366F1]/5 border-[#6366F1]/30'
-                        : 'bg-[#0F1420] border-[#1F2937]'
-                      }`}
+                          : 'bg-[#0F1420] border-[#1F2937]'
+                        }`}
                     >
                       <div className="flex items-start gap-3">
                         <button
@@ -771,7 +786,7 @@ const StudyPlanner = () => {
                                 {revDue && <span className="badge-warning">Revision due</span>}
                                 {ch.revisions?.r1 && ch.status === 'completed' && (
                                   <span className="text-[#6B7280]">
-                                    📅 Rev: {new Date(ch.revisions.r1).toLocaleDateString('en-GB', {day: '2-digit', month: 'short'})} → {new Date(ch.revisions.r3).toLocaleDateString('en-GB', {day: '2-digit', month: 'short'})}
+                                    📅 Rev: {new Date(ch.revisions.r1).toLocaleDateString('en-GB', { day: '2-digit', month: 'short' })} → {new Date(ch.revisions.r3).toLocaleDateString('en-GB', { day: '2-digit', month: 'short' })}
                                   </span>
                                 )}
                               </div>
@@ -862,9 +877,9 @@ const StudyPlanner = () => {
               const today = new Date();
               const year = today.getFullYear();
               const month = today.getMonth();
-              const firstDay = new Date(year, month, 1).getDay(); // 0=Sun
+              const firstDay = new Date(year, month, 1).getDay();
               const daysInMonth = new Date(year, month + 1, 0).getDate();
-              const offset = firstDay === 0 ? 6 : firstDay - 1; // make Monday first
+              const offset = firstDay === 0 ? 6 : firstDay - 1;
 
               const cells = [];
               for (let i = 0; i < offset; i++) cells.push(<div key={`e${i}`}></div>);
@@ -877,11 +892,10 @@ const StudyPlanner = () => {
                 cells.push(
                   <div
                     key={d}
-                    className={`aspect-square rounded-lg flex flex-col items-center justify-center text-xs font-medium transition-all ${
-                      isToday ? 'bg-[#6366F1] text-white' :
+                    className={`aspect-square rounded-lg flex flex-col items-center justify-center text-xs font-medium transition-all ${isToday ? 'bg-[#6366F1] text-white' :
                       daySessions.length > 0 ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30' :
-                      'text-[#9CA3AF] hover:bg-white/5'
-                    }`}
+                        'text-[#9CA3AF] hover:bg-white/5'
+                      }`}
                   >
                     <span>{d}</span>
                     {daySessions.length > 0 && (
