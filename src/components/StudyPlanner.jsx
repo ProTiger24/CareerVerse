@@ -18,7 +18,10 @@ const COLOR_OPTIONS = [
 
 const ICON_OPTIONS = ['📘', '📗', '📙', '📕', '💻', '🧮', '📐', '🔬', '🎨', '🌐', '⚗️', '🩺', '💼', '✍️', '🎯', '🏛️'];
 
-const API_BASE = import.meta.env.VITE_API_URL || 'https://careerverse2.onrender.com';
+// CRA + Environment Variable সাপোর্ট
+const API_BASE =
+  (typeof process !== 'undefined' && process.env?.REACT_APP_AI_BACKEND_URL) ||
+  'https://careerverse2.onrender.com';
 
 const StudyPlanner = () => {
   const { user } = useAuth();
@@ -26,6 +29,7 @@ const StudyPlanner = () => {
   const [sessions, setSessions] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [aiSuccess, setAiSuccess] = useState('');
   const [view, setView] = useState('plans'); // plans | calendar | report | revisions
   const [activeSubjectId, setActiveSubjectId] = useState(null);
 
@@ -41,7 +45,7 @@ const StudyPlanner = () => {
     color: '#6366F1',
     examDate: '',
     dailyMinutes: 120,
-    priority: 'medium', // low | medium | high
+    priority: 'medium',
     createdAt: new Date().toISOString()
   };
   const [subjectForm, setSubjectForm] = useState(emptySubject);
@@ -212,7 +216,10 @@ const StudyPlanner = () => {
 
   /* ============= TIMER ============= */
   const startTimer = (subjectId, chapter) => {
-    if (activeTimer) return alert('Another timer is running. Stop it first.');
+    if (activeTimer) {
+      setError('Another timer is already running. Stop it first.');
+      return;
+    }
     setActiveTimer({ subjectId, chapterId: chapter.id, chapter, startTime: Date.now(), elapsed: 0 });
   };
 
@@ -257,12 +264,13 @@ const StudyPlanner = () => {
     } catch (err) { setError('Failed: ' + err.message); }
   };
 
-  /* ============= AI PLAN ============= */
+  /* ============= AI PLAN (Auto Parse + Save, No Alerts) ============= */
   const generateAIPlan = async () => {
     if (!aiInput.trim() || !userId) return;
 
     setAiLoading(true);
     setError('');
+    setAiSuccess('');
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 60000); // Render cold start + AI response
@@ -272,7 +280,20 @@ const StudyPlanner = () => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          query: `Create a study plan: ${aiInput}. Return a JSON list of subjects with chapter names and suggested minutes per chapter.`,
+          query: `Create a study plan for: ${aiInput}. Respond ONLY with a valid JSON array (no markdown, no explanation) in this exact format:
+[
+  {
+    "subject": "Subject Name",
+    "icon": "📘",
+    "color": "#6366F1",
+    "priority": "high",
+    "dailyMinutes": 120,
+    "chapters": [
+      { "title": "Chapter 1 name", "estMinutes": 60 },
+      { "title": "Chapter 2 name", "estMinutes": 45 }
+    ]
+  }
+]`,
           context: 'study planning'
         }),
         signal: controller.signal
@@ -286,7 +307,97 @@ const StudyPlanner = () => {
       }
 
       const data = await resp.json();
-      alert('AI Response:\n\n' + (data.response || JSON.stringify(data)));
+      let raw = data.response || '';
+
+      // Markdown code fence থাকলে সরিয়ে ফেলুন
+      raw = raw.replace(/```json/gi, '').replace(/```/g, '').trim();
+
+      // টেক্সটের মাঝে JSON থাকলে সেটুকুই নিন
+      const firstBracket = raw.indexOf('[');
+      const lastBracket = raw.lastIndexOf(']');
+      if (firstBracket !== -1 && lastBracket !== -1) {
+        raw = raw.slice(firstBracket, lastBracket + 1);
+      } else {
+        const firstBrace = raw.indexOf('{');
+        const lastBrace = raw.lastIndexOf('}');
+        if (firstBrace !== -1 && lastBrace !== -1) {
+          raw = raw.slice(firstBrace, lastBrace + 1);
+        }
+      }
+
+      let plans;
+      try {
+        plans = JSON.parse(raw);
+      } catch (parseErr) {
+        console.error('AI JSON parse error:', parseErr, raw);
+        setError('AI returned an invalid plan format. Please try again with a clearer prompt.');
+        return;
+      }
+
+      if (!Array.isArray(plans)) {
+        if (Array.isArray(plans.subjects)) plans = plans.subjects;
+        else if (plans.subject || plans.name) plans = [plans];
+        else {
+          setError('AI returned an unexpected response format.');
+          return;
+        }
+      }
+
+      let createdSubjects = 0;
+      let addedChapters = 0;
+
+      for (const plan of plans) {
+        const subjectName = (plan.subject || plan.name || '').trim();
+        if (!subjectName) continue;
+
+        // একই নামের সাবজেক্ট আগে থেকে থাকলে সেটিতে চ্যাপ্টার যোগ করুন
+        const existing = subjects.find(
+          s => s.name.toLowerCase() === subjectName.toLowerCase()
+        );
+
+        let targetSubjectId;
+
+        if (existing) {
+          targetSubjectId = existing.id;
+        } else {
+          const subRef = push(ref(realtimeDb, `users/${userId}/studySubjects`));
+          await set(subRef, {
+            name: subjectName,
+            icon: plan.icon || '📘',
+            color: plan.color || '#6366F1',
+            examDate: plan.examDate || '',
+            dailyMinutes: Number(plan.dailyMinutes) || 120,
+            priority: ['low', 'medium', 'high'].includes(plan.priority) ? plan.priority : 'medium',
+            createdAt: new Date().toISOString()
+          });
+          targetSubjectId = subRef.key;
+          createdSubjects++;
+        }
+
+        const chaptersList = Array.isArray(plan.chapters) ? plan.chapters : [];
+        const chBaseRef = ref(realtimeDb, `users/${userId}/studySubjects/${targetSubjectId}/chapters`);
+
+        for (const ch of chaptersList) {
+          const chTitle = (ch.title || ch.name || '').trim();
+          if (!chTitle) continue;
+
+          const newChRef = push(chBaseRef);
+          await set(newChRef, {
+            title: chTitle,
+            estMinutes: Number(ch.estMinutes || ch.minutes) || 60,
+            notes: ch.notes || '',
+            status: 'not-started',
+            totalTime: 0,
+            completedAt: null,
+            revisions: { r1: null, r2: null, r3: null },
+            createdAt: new Date().toISOString()
+          });
+          addedChapters++;
+        }
+      }
+
+      setAiInput('');
+      setAiSuccess(`✅ Study plan created! New subjects: ${createdSubjects}, Chapters added: ${addedChapters}`);
     } catch (err) {
       console.error('AI Plan Error:', err);
       if (err.name === 'AbortError') {
@@ -398,6 +509,7 @@ const StudyPlanner = () => {
       </div>
 
       {error && <div className="card p-3 border-red-500/40 bg-red-500/5 text-red-400 text-sm">{error}</div>}
+      {aiSuccess && <div className="card p-3 border-emerald-500/40 bg-emerald-500/5 text-emerald-400 text-sm">{aiSuccess}</div>}
 
       {/* ============ PLANS VIEW ============ */}
       {view === 'plans' && !activeSubject && (
