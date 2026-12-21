@@ -46,12 +46,12 @@ scheduler_started = False
 
 
 def run_scheduler():
-    # এখন প্রসেস টাইমজোন Asia/Dhaka, তাই 20:00 মানে বাংলাদেশ সময় রাত ৮টা
-    schedule.every().day.at("20:00").do(check_and_send_reminders)
+    # এখন প্রসেস টাইমজোন Asia/Dhaka, তাই 18:00 মানে বাংলাদেশ সময় রাত ৬টা
+    schedule.every().day.at("18:00").do(check_and_send_reminders)
 
     now_str = time.strftime("%Y-%m-%d %H:%M:%S %Z")
     print(f"🚀 Background Reminder Scheduler Started! Current time: {now_str}")
-    print("⏰ It will run daily at 20:00 (Asia/Dhaka).")
+    print("⏰ It will run daily at 18:00 (Asia/Dhaka).")
 
     while True:
         schedule.run_pending()
